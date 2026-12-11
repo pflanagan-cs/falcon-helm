@@ -770,6 +770,31 @@
                 }
             ]
         },
+        "networkPolicy": {
+            "type": "object",
+            "properties": {
+                "enabled": {
+                    "type": "boolean",
+                    "default": false
+                },
+                "nodeCIDRs": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "pattern": "^[0-9a-fA-F:.]+/[0-9]{1,3}$"
+                    },
+                    "default": []
+                },
+                "cilium": {
+                    "type": "boolean",
+                    "default": false
+                },
+                "allowAllEgress": {
+                    "type": "boolean",
+                    "default": false
+                }
+            }
+        },
         "testing": {
             "type": "object",
             "properties": {

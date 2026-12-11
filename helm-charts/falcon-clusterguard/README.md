@@ -48,6 +48,7 @@ built around a single container image.
   - [DaemonSet Mode](#daemonset-mode)
   - [Image Analyzer Credentials](#image-analyzer-credentials)
   - [Image Analyzer Options](#image-analyzer-options)
+- [Network Requirements](#network-requirements)
 - [OpenShift Compatibility](#openshift-compatibility)
 - [Uninstall Helm Chart](#uninstall-helm-chart)
 - [Troubleshooting](#troubleshooting)
@@ -1036,6 +1037,217 @@ The Image Analyzer TLS certificate settings (`imageAnalyzer.iarAgentService.auto
 `certExpiration`, and `domainName`) are documented in [Certificate Management](#certificate-management).
 AKS registry authentication (`azure.*`) and the GKE metadata-server init container (`gke.enabled`) are in
 [Cloud Provider Configuration](#cloud-provider-configuration).
+
+## Network Requirements
+
+FCG runs every component in its install namespace (`falcon-system` by default). The components
+connect to each other, to kube-apiserver, and to the CrowdStrike cloud. If your cluster enforces
+NetworkPolicy, allow the flows below. The chart can create the ingress policies for you; see
+[Using the chart's NetworkPolicies](#using-the-charts-networkpolicies).
+
+> [!IMPORTANT]
+> **Upgrading from `falcon-sensor`, `falcon-kac` and `falcon-image-analyzer`:** the node sensor now
+> connects to the clusterguard controller. A policy that denies ingress to the FCG namespace
+> blocks that connection, even if it worked with the earlier charts. Most CNIs always allow a node
+> to reach pods on itself, so only the sensors on the other nodes are cut off: they keep
+> protecting their nodes but lose Kubernetes visibility without failing. It can also block
+> the admission webhook: with the default `failurePolicy: Ignore`, matching requests are
+> admitted without policy evaluation, each after the webhook's 10 second timeout.
+> Policies written for the `falcon-kac` or `falcon-image-analyzer` namespaces do not carry over.
+
+### Ingress
+
+The ports are the pod ports. A NetworkPolicy is evaluated after the Service has translated its
+port in the configurations targeted here, so allow `50051`, not the `api` Service's port `443`.
+Service address translation and policy enforcement ordering vary by CNI; verify the effective
+addresses and ports on your cluster.
+
+| Destination pod             | Port   | From                                                                        | Purpose                                               |
+|:----------------------------|:-------|:----------------------------------------------------------------------------|:------------------------------------------------------|
+| clusterguard controller     | `50051` | Node sensor on every node (node address)                                   | Kubernetes metadata over gRPC with mutual TLS         |
+| clusterguard controller     | `4443` | kube-apiserver; image analyzer; kubelet                                     | Admission webhook, install guard, scan results, health probes |
+| clusterguard controller     | `4080` | kubelet (node address)                                                      | Watcher health probes                                 |
+| image analyzer              | `8001` | clusterguard controller                                                     | Image scan requests                                   |
+
+`4443`, `4080` and `8001` follow `clusterguardController.webhookPort`,
+`clusterguardController.watcherPort` and `imageAnalyzer.iarAgentService.httpPort`.
+
+The node sensor runs with `hostNetwork: true`. Most CNIs treat its traffic as node traffic,
+which cannot reliably be selected with a `podSelector` or `namespaceSelector`. Kubernetes leaves
+[host-network policy behavior implementation-dependent](https://kubernetes.io/docs/concepts/services-networking/network-policies/#networkpolicy-and-hostnetwork-pods).
+For these implementations, allow the observed source addresses or node identities instead.
+The following are configuration guidelines, not a verified support matrix:
+
+| CNI                                     | Source address of the node sensor's traffic | Allow                                    |
+|:----------------------------------------|:--------------------------------------------|:-----------------------------------------|
+| Amazon VPC CNI (EKS)                    | Node IP                                     | The node subnets                         |
+| Azure CNI without Cilium, GKE without Dataplane V2 | Typically node IP                | Verify the source and allow the node subnets |
+| Calico with IPIP or VXLAN               | The remote node's tunnel address, which is in the Calico IP pool | Each node's tunnel address, or the IP pool (see below) |
+| Upstream Cilium                         | Node identity by default                    | `fromEntities: [host, remote-node]`, with the namespaced Cilium policy API available |
+| GKE Dataplane V2                        | Managed dataplane; not interchangeable with upstream Cilium | Follow GKE-specific policy/API guidance below |
+
+Under Calico IPIP or VXLAN, the node subnets alone are not enough: a sensor on another node
+connects from that node's tunnel address. List the tunnel addresses with:
+
+```bash
+kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.metadata.annotations.projectcalico\.org/IPv4IPIPTunnelAddr}{.metadata.annotations.projectcalico\.org/IPv4VXLANTunnelAddr}{"\n"}{end}'
+```
+
+A `/32` per tunnel address is the narrowest rule, but must be updated as nodes are added.
+Allowing the whole IP pool instead also admits ordinary pods to `50051` and the watcher probe
+port; gRPC still requires mutual TLS.
+
+The Amazon VPC CNI and Azure CNI give pods addresses from the node subnets, so allowing the node
+subnets admits every pod in the cluster to the same two ports. To admit only the nodes, list each
+node's IP as a `/32` and update the list as nodes are added.
+
+If you use [security groups for pods](https://docs.aws.amazon.com/eks/latest/userguide/security-groups-for-pods.html)
+on EKS, the controller pod's security group must also allow TCP `50051` from the node security group.
+
+kube-apiserver calls the admission webhook from the control plane, which usually cannot be
+selected and on managed clusters is outside the cluster network. If this traffic is blocked,
+each matching request waits the webhook's 10 second timeout. With the default
+`clusterguardController.webhook.failurePolicy: Ignore`, it is then **admitted without policy
+evaluation**. Setting `Fail` rejects pods instead, but workload objects (Deployments, Jobs,
+Services and so on) and install guard requests always fail open. Allow `4443` from any source,
+or from the control-plane range if you know it.
+The chart deliberately admits **all sources** on the webhook port, including ordinary pods.
+If you need a narrower allowlist, supply your own ingress policies instead of enabling the
+chart's policies; adding a restrictive standard NetworkPolicy cannot subtract this allowance.
+
+### Egress
+
+| Source                                  | Destination                                                                                         | Port            |
+|:----------------------------------------|:----------------------------------------------------------------------------------------------------|:----------------|
+| clusterguard controller, image analyzer | Cluster DNS                                                                                         | `53` TCP/UDP    |
+| clusterguard controller, image analyzer | kube-apiserver destinations as seen by your CNI (typically endpoint addresses, not only the Service ClusterIP) | Typically `443` or `6443` |
+| clusterguard controller                 | CrowdStrike cloud, when connecting directly                                                       | `443`           |
+| clusterguard controller                 | Proxy address configured by `falcon.aph`, when using a proxy                                       | Configured `falcon.app` port |
+| image analyzer                          | Proxy address from `imageAnalyzer.proxyConfig.HTTP_PROXY` / `HTTPS_PROXY`, when used               | Port in the proxy URL |
+| clusterguard controller, image analyzer | Provider-specific metadata and credential endpoints (see below)                                   | Provider-specific |
+| image analyzer                          | `container-upload.<region>.crowdstrike.com` and `api.<region>.crowdstrike.com`                      | `443`           |
+| image analyzer                          | Every container registry that hosts an image running in the cluster                                | `443`           |
+| image analyzer                          | image analyzer → clusterguard controller (`webhook` Service)                                        | `4443`          |
+| clusterguard controller                 | clusterguard controller → image analyzer (`iar-agent-service` Service)                             | `8001`          |
+
+The image analyzer pulls every running image itself, so its registry egress is as wide as the set
+of registries your workloads use. To route it through a proxy, set
+`imageAnalyzer.proxyConfig.HTTPS_PROXY`, and add the kube-apiserver address and `.svc` to
+`imageAnalyzer.proxyConfig.NO_PROXY`.
+Include the cluster's full service DNS suffix (usually `.svc.cluster.local`) and any metadata
+destinations that must bypass the proxy. The proxy connection might use `3128`, `8080`, or another
+configured port even when the upstream URL uses HTTPS on `443`. Keep direct egress rules for
+destinations that bypass the proxy. Registries using custom ports need those ports allowed too.
+
+Metadata and credential access depends on the provider and identity configuration:
+
+| Configuration | Destination | TCP ports |
+|:--------------|:------------|:----------|
+| AWS EC2 IMDS or Azure IMDS, when used | `169.254.169.254` | `80` |
+| GKE without Workload Identity Federation | `169.254.169.254/32` | `80` |
+| GKE Workload Identity Federation, without Dataplane V2, GKE 1.21.0-gke.1000 and later | `169.254.169.252/32` | `988`, `987` |
+| GKE Workload Identity Federation with Dataplane V2 | `169.254.169.254/32` | `80`, `8080` |
+
+These are not an exhaustive credential-service allowlist. For example, AWS STS, EKS Pod Identity,
+and Azure workload identity can introduce different destinations. Consult your provider's identity
+configuration and the current
+[GKE metadata egress requirements](https://cloud.google.com/kubernetes-engine/docs/how-to/network-policy).
+With `gke.enabled=true`, the image analyzer's init container waits for the metadata server, so
+blocking it keeps the image analyzer from starting.
+
+The node sensor's own traffic (to the CrowdStrike cloud, and to kube-apiserver during startup if the
+controller is unreachable) normally leaves from the node. Do not rely on these chart policies to
+control it; check your CNI's host-network behavior, host firewall, and cloud security groups.
+
+### Using the chart's NetworkPolicies
+
+The chart creates ingress NetworkPolicies for the clusterguard controller and image analyzer pods.
+The rules cover the documented flows under the assumptions above, but enabling them is not a
+guarantee of connectivity on every CNI. They isolate selected pods for ingress even without a
+namespace-wide default-deny. Validate cross-node traffic, admission evaluation, and image scanning
+on your exact CNI/version before rollout. The chart does not create a namespace-wide
+default-deny policy or restrict egress.
+
+| Parameter                           | Description                                                                                                                     | Default |
+|:------------------------------------|:--------------------------------------------------------------------------------------------------------------------------------|:--------|
+| `networkPolicy.enabled`             | Create ingress NetworkPolicies for the clusterguard controller and image analyzer                                              | `false` |
+| `networkPolicy.nodeCIDRs`           | Observed node/tunnel source ranges. Required for standard controller ingress, or IAR ingress from a host-network controller. | `[]`    |
+| `networkPolicy.cilium`              | Use namespaced `CiliumNetworkPolicy` objects; requires `cilium.io/v2/CiliumNetworkPolicy` and Cilium enforcement. Not a generic GKE switch. | `false` |
+| `networkPolicy.allowAllEgress`      | With `enabled=true`, allow **all internal and external egress** from the controller and image analyzer pods. | `false` |
+
+NetworkPolicies are additive, so no other NetworkPolicy can narrow `allowAllEgress`. To restrict
+egress, leave it `false` and write destination-specific egress policies from the table above.
+
+EKS with the Amazon VPC CNI:
+
+```yaml
+networkPolicy:
+  enabled: true
+  nodeCIDRs:
+    - 10.0.0.0/19     # node subnet, AZ a
+    - 10.0.32.0/19    # node subnet, AZ b
+```
+
+Calico with IPIP (the default `calico.yaml` install):
+
+```yaml
+networkPolicy:
+  enabled: true
+  nodeCIDRs:
+    - 192.168.0.0/16  # Calico IP pool
+    - 172.18.0.0/16   # node network
+```
+
+Upstream Cilium with the namespaced policy CRD installed and enforced:
+
+```yaml
+networkPolicy:
+  enabled: true
+  cilium: true
+```
+
+The chart checks that `cilium.io/v2/CiliumNetworkPolicy` is advertised by the API server before
+rendering a Cilium ingress policy. For offline rendering, explicitly supply
+`helm template ... --api-versions cilium.io/v2/CiliumNetworkPolicy`; this simulates API discovery,
+not enforcement.
+
+**GKE Dataplane V2:** do not select `cilium: true` solely because the dataplane is based on Cilium.
+Google documents a separately enabled
+[`CiliumClusterwideNetworkPolicy` API](https://cloud.google.com/kubernetes-engine/docs/how-to/configure-cilium-network-policy).
+That cluster-scoped resource is not the namespaced `CiliumNetworkPolicy` rendered here. Use
+GKE-supported policies for your cluster/version and validate the node-to-controller path; this
+chart does not translate its policies into GKE cluster-wide policies.
+
+The chart skips ingress policies for the controller or image analyzer when that component's
+`hostNetwork` value is `true`. This assumes the common node-traffic implementation described above;
+it does not establish that the pod is unfiltered. Configure any CNI host policies separately.
+
+### Checking connectivity
+
+When Kubernetes visibility is enabled for the sensors, each node sensor also holds a gRPC
+connection to the controller. The watcher logs the number of connected clients once a minute;
+it should equal the number of running node sensor pods:
+
+```bash
+kubectl logs -n falcon-system deploy/falcon-clusterguard-controller -c falcon-watcher --tail=200 \
+  | grep -oE '"?registeredClients"?=[0-9]+' | tail -1
+```
+
+A node sensor that cannot reach the controller logs this at startup, 30 seconds before it falls
+back to kube-apiserver. Check a sensor on a node other than the controller's, since the sensor on
+the controller's own node usually connects even when a policy blocks the others:
+
+```bash
+kubectl get pods -n falcon-system -l app=falcon-clusterguard -o wide   # the controller's node
+kubectl logs -n falcon-system <falcon-sensor-pod> -c init-falconstore | grep 'metadata service'
+```
+
+`Successfully queried metadata service` means the connection works; `Failed to query metadata
+service: ... i/o timeout` means a policy or firewall drops it.
+
+kube-apiserver logs `Failed calling webhook, failing open validating.falcon-kac.crowdstrike.com`
+when it cannot reach the admission webhook. A pod that is created successfully does not show
+that the webhook is reachable, because the webhook fails open.
 
 ## OpenShift Compatibility
 
